@@ -1,4 +1,5 @@
 mod terminal;
+mod vault_key;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -399,6 +400,10 @@ pub fn run() {
             update_restart,
             get_pending_update,
             check_updates_silent,
+            vault_key::vault_desktop_key_available,
+            vault_key::vault_desktop_key_create,
+            vault_key::vault_desktop_key_get,
+            vault_key::vault_desktop_key_delete,
         ])
         .setup(|app| {
             #[cfg(debug_assertions)]
