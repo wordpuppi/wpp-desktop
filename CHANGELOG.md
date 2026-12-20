@@ -1,5 +1,20 @@
 # WordPuppi Desktop — Changelog
 
+## 0.1.73
+
+- **Locked forms & Double-Lock Vault (`dlk:v2`):** lock form submissions with
+  post-quantum hybrid customer encryption (X25519 + ML-KEM-768) so only your
+  vault keys can read them (AB#1208, AB#1209, AB#1210, AB#1252, AB#1253,
+  AB#1281).
+- **Branded member emails:** customize newsletter, welcome, and sign-in email
+  templates in Theme → Emails and Members → Emails with live desktop/mobile
+  previews and Baxter support (AB#1201).
+- **Post editor:** re-crop a post's feature image with mouse or keyboard
+  (AB#574), and keep HTML typed in the Source tab intact across saves (AB#575).
+- **Site safety & polish:** read site content while a build runs (AB#1246),
+  resume fenced builds (AB#1245), safer media deletion warnings (AB#1038),
+  and Site health timing improvements (AB#1248).
+
 ## 0.1.72
 
 - Settings: a **Search** box filters the sections by name and by the fields
