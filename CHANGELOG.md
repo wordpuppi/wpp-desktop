@@ -1,5 +1,12 @@
 # WordPuppi Desktop — Changelog
 
+## 0.1.74
+
+- **Vault Keychain honesty on macOS:** probe macOS Data Protection Keychain
+  availability without prompting and report the actual storage backend on key
+  enrollment, labeling desktop keys as **Desktop Keychain** (instead of
+  **Touch ID**) when Data Protection Keychain entitlements are unavailable.
+
 ## 0.1.73
 
 - **Locked forms & Double-Lock Vault (`dlk:v2`):** lock form submissions with
