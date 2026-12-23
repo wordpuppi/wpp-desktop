@@ -1,5 +1,10 @@
 # WordPuppi Desktop — Changelog
 
+## 0.1.75
+
+- **Locked forms:** one entry that cannot be opened no longer hides the other
+  entries on the page (AB#1299).
+
 ## 0.1.74
 
 - **Vault Keychain honesty on macOS:** probe macOS Data Protection Keychain
