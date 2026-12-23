@@ -12,12 +12,20 @@
 //! Unsigned `tauri dev` binaries lack Keychain Sharing entitlements and receive
 //! `errSecMissingEntitlement (-34018)`, so macOS seamlessly falls back to the
 //! standard `keyring` login Keychain entry on `-34018`.
+//!
+//! The `login_desktop_key_*` commands store the Touch ID sign-in secret with the
+//! same code but a stricter policy: a separate service, fingerprints only, and no
+//! fallback, because a plain keychain item would be a password-less auto-login.
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use rand::{rngs::OsRng, RngCore};
 use zeroize::Zeroizing;
 
 pub const SERVICE_NAME: &str = "com.wordpuppi.vault";
+/// Never the vault's service: a login item must not read, replace or delete a vault item.
+const LOGIN_SERVICE_NAME: &str = "com.wordpuppi.login";
+const DEFAULT_LOGIN_PROMPT: &str = "sign in to WordPuppi";
+const LOGIN_UNAVAILABLE: &str = "Touch ID sign-in is not available on this device";
 const SECRET_LEN: usize = 32;
 const MAX_KEY_PART_LEN: usize = 128;
 #[cfg(target_os = "macos")]
@@ -147,7 +155,7 @@ mod macos_keychain {
 
     use zeroize::Zeroizing;
 
-    use super::{DEFAULT_BIOMETRIC_PROMPT, SERVICE_NAME};
+    use super::{DEFAULT_BIOMETRIC_PROMPT, LOGIN_UNAVAILABLE, SERVICE_NAME};
 
     type CFAllocatorRef = *const c_void;
     type CFTypeRef = *const c_void;
@@ -291,16 +299,24 @@ mod macos_keychain {
         CfRef::new(ptr)
     }
 
+    /// Access-control flags to try in order; the first set macOS accepts is used.
+    pub(super) type AccessPolicy = &'static [CFOptionFlags];
+
+    /// Touch ID, or the Mac password as a fallback.
+    pub(super) const VAULT_POLICY: AccessPolicy = &[
+        K_SEC_ACCESS_CONTROL_BIOMETRY_CURRENT_SET | K_SEC_ACCESS_CONTROL_USER_PRESENCE,
+        K_SEC_ACCESS_CONTROL_BIOMETRY_CURRENT_SET
+            | K_SEC_ACCESS_CONTROL_OR
+            | K_SEC_ACCESS_CONTROL_DEVICE_PASSCODE,
+        K_SEC_ACCESS_CONTROL_USER_PRESENCE,
+    ];
+
+    /// Only the fingerprints enrolled now; the Mac password is not accepted.
+    pub(super) const LOGIN_POLICY: AccessPolicy = &[K_SEC_ACCESS_CONTROL_BIOMETRY_CURRENT_SET];
+
     /// Create a biometric-gated `SecAccessControlRef` (in-memory only; does not touch Keychain).
-    pub(super) fn create_access_control() -> Option<CfRef> {
-        let candidates = [
-            K_SEC_ACCESS_CONTROL_BIOMETRY_CURRENT_SET | K_SEC_ACCESS_CONTROL_USER_PRESENCE,
-            K_SEC_ACCESS_CONTROL_BIOMETRY_CURRENT_SET
-                | K_SEC_ACCESS_CONTROL_OR
-                | K_SEC_ACCESS_CONTROL_DEVICE_PASSCODE,
-            K_SEC_ACCESS_CONTROL_USER_PRESENCE,
-        ];
-        for flags in candidates {
+    pub(super) fn create_access_control(policy: AccessPolicy) -> Option<CfRef> {
+        for &flags in policy {
             let mut err: CFTypeRef = null();
             let acl = unsafe {
                 SecAccessControlCreateWithFlags(
@@ -380,6 +396,25 @@ mod macos_keychain {
         Error(OSStatus),
     }
 
+    impl<T> BiometricResult<T> {
+        /// Every outcome except success is an error; login has no fallback.
+        pub(super) fn into_login_result(self) -> Result<T, String> {
+            match self {
+                Self::Ok(value) => Ok(value),
+                Self::MissingEntitlement => Err(LOGIN_UNAVAILABLE.to_string()),
+                // macOS also reports the item as missing once the enrolled fingerprints change.
+                Self::NotFound => Err("Touch ID sign-in is not set up on this Mac, or its \
+                     fingerprints have changed. Sign in another way and set it up again."
+                    .to_string()),
+                Self::UserCanceled => Err("Biometric authentication was cancelled".to_string()),
+                Self::AuthFailed => Err("Biometric authentication failed. If the fingerprints on \
+                     this Mac have changed, sign in another way and set up Touch ID again."
+                    .to_string()),
+                Self::Error(code) => Err(format!("Touch ID sign-in failed (status {code})")),
+            }
+        }
+    }
+
     pub(super) fn delete_biometric(service: &str, account: &str) -> BiometricResult<bool> {
         let Some(cf_service) = cf_string(service) else {
             return BiometricResult::Error(-50);
@@ -410,8 +445,9 @@ mod macos_keychain {
         service: &str,
         account: &str,
         secret_b64: &str,
+        policy: AccessPolicy,
     ) -> BiometricResult<()> {
-        let Some(acl) = create_access_control() else {
+        let Some(acl) = create_access_control(policy) else {
             return BiometricResult::Error(-50);
         };
         let Some(cf_service) = cf_string(service) else {
@@ -539,7 +575,12 @@ impl VaultKeyStore for OsKeyStore {
             // entitlements and return errSecMissingEntitlement (-34018); fall back
             // cleanly to standard keyring::Entry in that case (or on debug builds).
             if !cfg!(debug_assertions) {
-                match macos_keychain::store_biometric(service, account, secret_b64) {
+                match macos_keychain::store_biometric(
+                    service,
+                    account,
+                    secret_b64,
+                    macos_keychain::VAULT_POLICY,
+                ) {
                     macos_keychain::BiometricResult::Ok(()) => {
                         // Best-effort removal of any stale legacy keyring item.
                         let _ = keyring_delete(service, account);
@@ -642,14 +683,67 @@ impl VaultKeyStore for OsKeyStore {
     }
 }
 
+/// Biometric Data Protection Keychain only. Unlike `OsKeyStore` it never touches
+/// the plain login keychain, on store, load or delete.
+struct BiometricKeyStore;
+
+impl VaultKeyStore for BiometricKeyStore {
+    fn store(
+        &self,
+        service: &str,
+        account: &str,
+        secret_b64: &str,
+    ) -> Result<DesktopKeyBackend, String> {
+        #[cfg(target_os = "macos")]
+        if biometry_supported() {
+            return macos_keychain::store_biometric(
+                service,
+                account,
+                secret_b64,
+                macos_keychain::LOGIN_POLICY,
+            )
+            .into_login_result()
+            .map(|()| DesktopKeyBackend::BiometricDpKeychain);
+        }
+        let _ = (service, account, secret_b64);
+        Err(LOGIN_UNAVAILABLE.to_string())
+    }
+
+    fn load(&self, service: &str, account: &str, prompt: Option<&str>) -> Result<String, String> {
+        #[cfg(target_os = "macos")]
+        if biometry_supported() {
+            return macos_keychain::load_biometric(service, account, prompt)
+                .into_login_result()
+                .map(|secret| secret.to_string());
+        }
+        let _ = (service, account, prompt);
+        Err(LOGIN_UNAVAILABLE.to_string())
+    }
+
+    fn delete(&self, service: &str, account: &str) -> Result<bool, String> {
+        // Not gated on biometry_supported(): removal must work with the lid closed.
+        #[cfg(target_os = "macos")]
+        if !cfg!(debug_assertions) {
+            return match macos_keychain::delete_biometric(service, account) {
+                macos_keychain::BiometricResult::NotFound
+                | macos_keychain::BiometricResult::MissingEntitlement => Ok(false),
+                other => other.into_login_result(),
+            };
+        }
+        let _ = (service, account);
+        Ok(false)
+    }
+}
+
 fn create_key_with_store(
     store: &dyn VaultKeyStore,
+    service: &str,
     env: &str,
     user_pid: &str,
 ) -> Result<DesktopKeyCreateResult, String> {
     let account = build_account_key(env, user_pid)?;
     let secret = generate_secret_b64();
-    let backend = store.store(SERVICE_NAME, &account, &secret)?;
+    let backend = store.store(service, &account, &secret)?;
     Ok(DesktopKeyCreateResult {
         secret_b64: secret.to_string(),
         backend,
@@ -658,23 +752,93 @@ fn create_key_with_store(
 
 fn get_key_with_store(
     store: &dyn VaultKeyStore,
+    service: &str,
     env: &str,
     user_pid: &str,
     prompt: Option<&str>,
 ) -> Result<String, String> {
     let account = build_account_key(env, user_pid)?;
-    let raw = Zeroizing::new(store.load(SERVICE_NAME, &account, prompt)?);
+    let raw = Zeroizing::new(store.load(service, &account, prompt)?);
     let validated = validate_secret_b64(&raw)?;
     Ok(validated.to_string())
 }
 
 fn delete_key_with_store(
     store: &dyn VaultKeyStore,
+    service: &str,
     env: &str,
     user_pid: &str,
 ) -> Result<bool, String> {
     let account = build_account_key(env, user_pid)?;
-    store.delete(SERVICE_NAME, &account)
+    store.delete(service, &account)
+}
+
+fn create_login_secret_with_store(
+    store: &dyn VaultKeyStore,
+    env: &str,
+    user_pid: &str,
+) -> Result<String, String> {
+    let error = match create_key_with_store(store, LOGIN_SERVICE_NAME, env, user_pid) {
+        Ok(created) if created.backend == DesktopKeyBackend::BiometricDpKeychain => {
+            return Ok(created.secret_b64);
+        }
+        Ok(created) => {
+            drop(Zeroizing::new(created.secret_b64));
+            LOGIN_UNAVAILABLE.to_string()
+        }
+        Err(error) => error,
+    };
+    let _ = delete_key_with_store(store, LOGIN_SERVICE_NAME, env, user_pid);
+    Err(error)
+}
+
+fn get_login_secret_with_store(
+    store: &dyn VaultKeyStore,
+    env: &str,
+    user_pid: &str,
+    prompt: Option<&str>,
+) -> Result<String, String> {
+    let prompt = prompt
+        .filter(|p| !p.trim().is_empty())
+        .unwrap_or(DEFAULT_LOGIN_PROMPT);
+    get_key_with_store(store, LOGIN_SERVICE_NAME, env, user_pid, Some(prompt))
+}
+
+/// True only for a release build with enrolled Touch ID and the keychain entitlement.
+fn biometry_supported() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        !cfg!(debug_assertions)
+            && macos_keychain::biometry_supported()
+            && macos_keychain::dp_keychain_available()
+    }
+    #[cfg(not(target_os = "macos"))]
+    false
+}
+
+#[tauri::command]
+pub fn login_desktop_key_available() -> bool {
+    biometry_supported()
+}
+
+#[tauri::command]
+pub fn login_desktop_key_create(env: String, user_pid: String) -> Result<String, String> {
+    create_login_secret_with_store(&BiometricKeyStore, &env, &user_pid)
+}
+
+// async: the keychain read blocks its thread until the Touch ID prompt closes.
+#[tauri::command(async)]
+pub fn login_desktop_key_get(
+    env: String,
+    user_pid: String,
+    prompt: Option<String>,
+) -> Result<String, String> {
+    get_login_secret_with_store(&BiometricKeyStore, &env, &user_pid, prompt.as_deref())
+}
+
+#[tauri::command]
+pub fn login_desktop_key_delete(env: String, user_pid: String) -> Result<bool, String> {
+    delete_key_with_store(&BiometricKeyStore, LOGIN_SERVICE_NAME, &env, &user_pid)
 }
 
 #[tauri::command]
@@ -685,16 +849,9 @@ pub fn vault_desktop_key_available() -> DesktopKeyAvailability {
         target_os = "linux"
     ));
 
-    #[cfg(target_os = "macos")]
-    let biometry_supported = !cfg!(debug_assertions)
-        && macos_keychain::biometry_supported()
-        && macos_keychain::dp_keychain_available();
-    #[cfg(not(target_os = "macos"))]
-    let biometry_supported = false;
-
     DesktopKeyAvailability {
         available,
-        biometry_supported,
+        biometry_supported: biometry_supported(),
         platform: std::env::consts::OS.to_string(),
     }
 }
@@ -704,21 +861,22 @@ pub fn vault_desktop_key_create(
     env: String,
     user_pid: String,
 ) -> Result<DesktopKeyCreateResult, String> {
-    create_key_with_store(&OsKeyStore, &env, &user_pid)
+    create_key_with_store(&OsKeyStore, SERVICE_NAME, &env, &user_pid)
 }
 
-#[tauri::command]
+// async: the keychain read blocks its thread until the Touch ID prompt closes.
+#[tauri::command(async)]
 pub fn vault_desktop_key_get(
     env: String,
     user_pid: String,
     prompt: Option<String>,
 ) -> Result<String, String> {
-    get_key_with_store(&OsKeyStore, &env, &user_pid, prompt.as_deref())
+    get_key_with_store(&OsKeyStore, SERVICE_NAME, &env, &user_pid, prompt.as_deref())
 }
 
 #[tauri::command]
 pub fn vault_desktop_key_delete(env: String, user_pid: String) -> Result<bool, String> {
-    delete_key_with_store(&OsKeyStore, &env, &user_pid)
+    delete_key_with_store(&OsKeyStore, SERVICE_NAME, &env, &user_pid)
 }
 
 #[cfg(test)]
@@ -729,10 +887,11 @@ mod tests {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
 
     use super::{
-        build_account_key, create_key_with_store, delete_key_with_store, generate_secret_b64,
-        get_key_with_store, validate_secret_b64, vault_desktop_key_available,
+        build_account_key, create_key_with_store, create_login_secret_with_store,
+        delete_key_with_store, generate_secret_b64, get_key_with_store,
+        get_login_secret_with_store, validate_secret_b64, vault_desktop_key_available,
         DesktopKeyAvailability, DesktopKeyBackend, DesktopKeyCreateResult, VaultKeyStore,
-        SECRET_LEN, SERVICE_NAME,
+        DEFAULT_LOGIN_PROMPT, LOGIN_SERVICE_NAME, SECRET_LEN, SERVICE_NAME,
     };
 
     struct MemoryKeyStore {
@@ -886,11 +1045,11 @@ mod tests {
         let store = MemoryKeyStore::default();
 
         // Deleting a missing key is idempotent -> Ok(false).
-        assert!(!delete_key_with_store(&store, "qa", "user_42").unwrap());
-        assert!(get_key_with_store(&store, "qa", "user_42", None).is_err());
+        assert!(!delete_key_with_store(&store, SERVICE_NAME, "qa", "user_42").unwrap());
+        assert!(get_key_with_store(&store, SERVICE_NAME, "qa", "user_42", None).is_err());
 
         // Create stores under com.wordpuppi.vault / qa:user_42 and returns valid 32B base64.
-        let created = create_key_with_store(&store, "qa", "user_42").unwrap();
+        let created = create_key_with_store(&store, SERVICE_NAME, "qa", "user_42").unwrap();
         assert_eq!(created.backend, DesktopKeyBackend::OsKeychain);
         assert_eq!(STANDARD.decode(&created.secret_b64).unwrap().len(), SECRET_LEN);
         assert!(store
@@ -901,7 +1060,7 @@ mod tests {
 
         // Get retrieves the exact secret and forwards prompt.
         let fetched =
-            get_key_with_store(&store, "qa", "user_42", Some("Unlock QA vault")).unwrap();
+            get_key_with_store(&store, SERVICE_NAME, "qa", "user_42", Some("Unlock QA vault")).unwrap();
         assert_eq!(fetched, created.secret_b64);
         assert_eq!(
             store.last_prompt.lock().unwrap().as_deref(),
@@ -909,9 +1068,9 @@ mod tests {
         );
 
         // Delete removes it and is idempotent on second call.
-        assert!(delete_key_with_store(&store, "qa", "user_42").unwrap());
-        assert!(!delete_key_with_store(&store, "qa", "user_42").unwrap());
-        assert!(get_key_with_store(&store, "qa", "user_42", None).is_err());
+        assert!(delete_key_with_store(&store, SERVICE_NAME, "qa", "user_42").unwrap());
+        assert!(!delete_key_with_store(&store, SERVICE_NAME, "qa", "user_42").unwrap());
+        assert!(get_key_with_store(&store, SERVICE_NAME, "qa", "user_42", None).is_err());
     }
 
     #[test]
@@ -944,12 +1103,12 @@ mod tests {
     #[test]
     fn create_key_with_store_reports_backend_returned_by_store() {
         let dp_store = MemoryKeyStore::with_backend(DesktopKeyBackend::BiometricDpKeychain);
-        let dp_created = create_key_with_store(&dp_store, "prod", "user_dp").unwrap();
+        let dp_created = create_key_with_store(&dp_store, SERVICE_NAME, "prod", "user_dp").unwrap();
         assert_eq!(dp_created.backend, DesktopKeyBackend::BiometricDpKeychain);
         assert_eq!(STANDARD.decode(&dp_created.secret_b64).unwrap().len(), SECRET_LEN);
 
         let os_store = MemoryKeyStore::with_backend(DesktopKeyBackend::OsKeychain);
-        let os_created = create_key_with_store(&os_store, "prod", "user_os").unwrap();
+        let os_created = create_key_with_store(&os_store, SERVICE_NAME, "prod", "user_os").unwrap();
         assert_eq!(os_created.backend, DesktopKeyBackend::OsKeychain);
         assert_eq!(STANDARD.decode(&os_created.secret_b64).unwrap().len(), SECRET_LEN);
     }
@@ -968,16 +1127,120 @@ mod tests {
         store
             .store(SERVICE_NAME, "prod:user_9", &STANDARD.encode([7u8; 12]))
             .unwrap();
-        let err = get_key_with_store(&store, "prod", "user_9", None).unwrap_err();
+        let err = get_key_with_store(&store, SERVICE_NAME, "prod", "user_9", None).unwrap_err();
         assert!(err.contains("expected 32 bytes"), "unexpected error: {err}");
     }
 
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_access_control_object_constructs_cleanly() {
-        assert!(
-            super::macos_keychain::create_access_control().is_some(),
-            "SecAccessControlCreateWithFlags should construct a valid access control handle"
+        use super::macos_keychain::{create_access_control, LOGIN_POLICY, VAULT_POLICY};
+        for policy in [VAULT_POLICY, LOGIN_POLICY] {
+            assert!(
+                create_access_control(policy).is_some(),
+                "SecAccessControlCreateWithFlags should construct a valid access control handle"
+            );
+        }
+    }
+
+    #[test]
+    fn login_create_refuses_a_plain_keychain_store_and_cleans_up() {
+        let store = MemoryKeyStore::with_backend(DesktopKeyBackend::OsKeychain);
+        let vault = create_key_with_store(&store, SERVICE_NAME, "prod", "user_1").unwrap();
+
+        assert!(create_login_secret_with_store(&store, "prod", "user_1").is_err());
+
+        assert_eq!(store.entries.lock().unwrap().len(), 1);
+        assert_eq!(
+            get_key_with_store(&store, SERVICE_NAME, "prod", "user_1", None).unwrap(),
+            vault.secret_b64
         );
+    }
+
+    #[test]
+    fn login_create_cleans_up_when_the_store_fails_midway() {
+        struct FailsAfterWrite(MemoryKeyStore);
+        impl VaultKeyStore for FailsAfterWrite {
+            fn store(&self, s: &str, a: &str, secret: &str) -> Result<DesktopKeyBackend, String> {
+                self.0.store(s, a, secret)?;
+                Err("boom".to_string())
+            }
+            fn load(&self, s: &str, a: &str, p: Option<&str>) -> Result<String, String> {
+                self.0.load(s, a, p)
+            }
+            fn delete(&self, s: &str, a: &str) -> Result<bool, String> {
+                self.0.delete(s, a)
+            }
+        }
+        let store = FailsAfterWrite(MemoryKeyStore::default());
+        let err = create_login_secret_with_store(&store, "prod", "user_1").unwrap_err();
+        assert_eq!(err, "boom");
+        assert!(store.0.entries.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn login_and_vault_items_never_touch_each_other() {
+        assert_ne!(LOGIN_SERVICE_NAME, SERVICE_NAME);
+        let store = MemoryKeyStore::with_backend(DesktopKeyBackend::BiometricDpKeychain);
+        let (env, pid) = ("prod", "user_1");
+
+        let vault = create_key_with_store(&store, SERVICE_NAME, env, pid).unwrap().secret_b64;
+        assert!(get_login_secret_with_store(&store, env, pid, None).is_err());
+        assert!(!delete_key_with_store(&store, LOGIN_SERVICE_NAME, env, pid).unwrap());
+
+        create_login_secret_with_store(&store, env, pid).unwrap();
+        let login = create_login_secret_with_store(&store, env, pid).unwrap();
+        assert_ne!(login, vault);
+        assert_eq!(get_key_with_store(&store, SERVICE_NAME, env, pid, None).unwrap(), vault);
+
+        assert!(delete_key_with_store(&store, SERVICE_NAME, env, pid).unwrap());
+        assert_eq!(get_login_secret_with_store(&store, env, pid, None).unwrap(), login);
+    }
+
+    #[test]
+    fn login_get_never_shows_the_vault_prompt() {
+        let store = MemoryKeyStore::with_backend(DesktopKeyBackend::BiometricDpKeychain);
+        create_login_secret_with_store(&store, "prod", "user_1").unwrap();
+        for (prompt, shown) in [
+            (None, DEFAULT_LOGIN_PROMPT),
+            (Some("  "), DEFAULT_LOGIN_PROMPT),
+            (Some("sign in as Ana"), "sign in as Ana"),
+        ] {
+            get_login_secret_with_store(&store, "prod", "user_1", prompt).unwrap();
+            assert_eq!(store.last_prompt.lock().unwrap().as_deref(), Some(shown));
+        }
+    }
+
+    // Debug builds return before any keychain call, so the real commands are safe to run here.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn login_commands_are_unavailable_in_debug_builds() {
+        let (env, pid) = (|| "qa".to_string(), || "user_1".to_string());
+        assert!(!super::login_desktop_key_available());
+        assert_eq!(
+            super::login_desktop_key_create(env(), pid()).unwrap_err(),
+            super::LOGIN_UNAVAILABLE
+        );
+        assert_eq!(
+            super::login_desktop_key_get(env(), pid(), None).unwrap_err(),
+            super::LOGIN_UNAVAILABLE
+        );
+        assert!(!super::login_desktop_key_delete(env(), pid()).unwrap());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn login_treats_every_biometric_failure_as_an_error() {
+        use super::macos_keychain::BiometricResult;
+        for (result, expected) in [
+            (BiometricResult::MissingEntitlement, "not available"),
+            (BiometricResult::NotFound, "fingerprints have changed"),
+            (BiometricResult::UserCanceled, "cancelled"),
+            (BiometricResult::AuthFailed, "have changed"),
+            (BiometricResult::Error(-25308), "-25308"),
+        ] {
+            let err = BiometricResult::<()>::into_login_result(result).unwrap_err();
+            assert!(err.contains(expected), "{err}");
+        }
     }
 }

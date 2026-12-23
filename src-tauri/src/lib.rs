@@ -404,6 +404,10 @@ pub fn run() {
             vault_key::vault_desktop_key_create,
             vault_key::vault_desktop_key_get,
             vault_key::vault_desktop_key_delete,
+            vault_key::login_desktop_key_available,
+            vault_key::login_desktop_key_create,
+            vault_key::login_desktop_key_get,
+            vault_key::login_desktop_key_delete,
         ])
         .setup(|app| {
             #[cfg(debug_assertions)]
