@@ -1,5 +1,10 @@
 # WordPuppi Desktop — Changelog
 
+## 0.1.76
+
+- **New logo:** the app icon and the logo inside the app show the new smiling
+  WordPuppi face.
+
 ## 0.1.75
 
 - **Locked forms:** one entry that cannot be opened no longer hides the other
